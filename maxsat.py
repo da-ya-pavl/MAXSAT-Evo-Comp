@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 import argparse
 import gzip
-import random
 import time
+import numpy as np
 
 
 # --- exercise 1: clause satisfaction ---
@@ -73,96 +73,149 @@ def count_satisfied(clauses, assignment):
 
 # --- exercise 3: evolutionary algorithm ---
 
-def evaluate_fitness(clauses, individual):
-    """count satisfied clauses for an individual (bytearray)."""
-    count = 0
-    for clause in clauses:
+def build_clause_arrays(clauses, num_vars):
+    """precompute clause structure for vectorized fitness and incremental local search."""
+    num_clauses = len(clauses)
+    pos_mask = np.zeros((num_clauses, num_vars), dtype=np.int8)
+    neg_mask = np.zeros((num_clauses, num_vars), dtype=np.int8)
+    # var_clauses[v] = list of clause indices containing variable v
+    var_clauses = [[] for _ in range(num_vars)]
+    for i, clause in enumerate(clauses):
         for lit in clause:
             if lit > 0:
-                if individual[lit - 1] == 1:
-                    count += 1
-                    break
+                pos_mask[i, lit - 1] = 1
+                var_clauses[lit - 1].append(i)
             else:
-                if individual[(-lit) - 1] == 0:
-                    count += 1
-                    break
-    return count
+                neg_mask[i, (-lit) - 1] = 1
+                var_clauses[(-lit) - 1].append(i)
+    return pos_mask, neg_mask, var_clauses
 
 
-def tournament_select(population, fitnesses, k):
-    """select one individual via tournament selection."""
-    indices = random.sample(range(len(population)), k)
-    best_idx = max(indices, key=lambda i: fitnesses[i])
-    return population[best_idx]
+def evaluate_pop(pop, pos_mask, neg_mask):
+    """vectorized fitness for entire population."""
+    pos_hits = pop @ pos_mask.T
+    neg_hits = (1 - pop) @ neg_mask.T
+    satisfied = (pos_hits + neg_hits) > 0
+    return satisfied.sum(axis=1)
 
 
-def uniform_crossover(parent1, parent2):
-    """produce two children via uniform crossover."""
-    n = len(parent1)
-    child1 = bytearray(n)
-    child2 = bytearray(n)
-    for i in range(n):
-        if random.random() < 0.5:
-            child1[i] = parent1[i]
-            child2[i] = parent2[i]
-        else:
-            child1[i] = parent2[i]
-            child2[i] = parent1[i]
-    return child1, child2
+def clause_sat_counts(ind, pos_mask, neg_mask):
+    """per-clause satisfaction count (how many literals satisfied) for local search."""
+    pos_hits = ind @ pos_mask.T
+    neg_hits = (1 - ind) @ neg_mask.T
+    return pos_hits + neg_hits  # >0 means satisfied
 
 
-def bitflip_mutate(individual, mutation_rate):
-    """mutate individual by flipping each bit with given probability."""
-    for i in range(len(individual)):
-        if random.random() < mutation_rate:
-            individual[i] ^= 1
+def local_search(ind, pos_mask, neg_mask, var_clauses, max_passes=2):
+    """incremental first-improvement local search.
+    only recomputes clauses affected by each flip."""
+    sat = clause_sat_counts(ind, pos_mask, neg_mask)
+    current_fit = int(np.sum(sat > 0))
+    n = len(ind)
+
+    for _ in range(max_passes):
+        improved = False
+        order = np.random.permutation(n)
+        for i in order:
+            affected = var_clauses[i]
+            if not affected:
+                continue
+            # compute delta: how fitness changes if we flip bit i
+            delta = 0
+            for c in affected:
+                was_sat = sat[c] > 0
+                # flipping bit i: if positive literal, contribution changes by -1/+1
+                # if negative literal, contribution changes by +1/-1
+                change = 0
+                if pos_mask[c, i]:
+                    change += -1 if ind[i] == 1 else 1
+                if neg_mask[c, i]:
+                    change += 1 if ind[i] == 1 else -1
+                new_sat_count = sat[c] + change
+                now_sat = new_sat_count > 0
+                if now_sat and not was_sat:
+                    delta += 1
+                elif was_sat and not now_sat:
+                    delta -= 1
+            if delta > 0:
+                # apply the flip
+                ind[i] ^= 1
+                for c in affected:
+                    change = 0
+                    if pos_mask[c, i]:
+                        change += 1 if ind[i] == 1 else -1
+                    if neg_mask[c, i]:
+                        change += -1 if ind[i] == 1 else 1
+                    sat[c] += change
+                current_fit += delta
+                improved = True
+        if not improved:
+            break
+
+    return ind, current_fit
 
 
 def run_ea(clauses, num_vars, time_budget, pop_size=100, tourn_size=3, mut_rate=None):
-    """run one repetition of the ga. returns (t, nsat, xbest_str)."""
+    """run one repetition of the ga with local search. returns (t, nsat, xbest_str)."""
     if mut_rate is None:
         mut_rate = 1.0 / num_vars
 
-    # init population
-    population = [bytearray(random.getrandbits(1) for _ in range(num_vars))
-                  for _ in range(pop_size)]
-    fitnesses = [evaluate_fitness(clauses, ind) for ind in population]
+    pos_mask, neg_mask, var_clauses = build_clause_arrays(clauses, num_vars)
+
+    # init population as numpy array
+    pop = np.random.randint(0, 2, size=(pop_size, num_vars), dtype=np.int8)
+    fitnesses = evaluate_pop(pop, pos_mask, neg_mask)
 
     # track best
-    best_idx = max(range(pop_size), key=lambda i: fitnesses[i])
-    best_fitness = fitnesses[best_idx]
-    best_individual = bytearray(population[best_idx])
+    best_idx = int(np.argmax(fitnesses))
+    best_fitness = int(fitnesses[best_idx])
+    best_individual = pop[best_idx].copy()
 
     generation = 0
     start_time = time.time()
 
-    while time.time() - start_time < time_budget:
-        new_pop = [bytearray(best_individual)]  # elitism
-        new_fit = [best_fitness]
+    # spend 90% of time on GA, reserve 10% for final local search
+    ga_budget = time_budget * 0.9
 
-        while len(new_pop) < pop_size:
-            p1 = tournament_select(population, fitnesses, tourn_size)
-            p2 = tournament_select(population, fitnesses, tourn_size)
-            c1, c2 = uniform_crossover(p1, p2)
-            bitflip_mutate(c1, mut_rate)
-            bitflip_mutate(c2, mut_rate)
+    while time.time() - start_time < ga_budget:
+        new_pop = np.empty((pop_size, num_vars), dtype=np.int8)
+        new_pop[0] = best_individual  # elitism
 
-            new_pop.append(c1)
-            new_fit.append(evaluate_fitness(clauses, c1))
+        # tournament selection for all parents at once
+        idx = np.random.randint(0, pop_size, size=(pop_size - 1, 2, tourn_size))
+        tourn_fit = fitnesses[idx]
+        winners = idx[np.arange(pop_size - 1)[:, None], np.arange(2)[None, :],
+                       np.argmax(tourn_fit, axis=2)]
+        parents1 = pop[winners[:, 0]]
+        parents2 = pop[winners[:, 1]]
 
-            if len(new_pop) < pop_size:
-                new_pop.append(c2)
-                new_fit.append(evaluate_fitness(clauses, c2))
+        # uniform crossover
+        mask = np.random.randint(0, 2, size=(pop_size - 1, num_vars), dtype=np.int8)
+        children = np.where(mask, parents1, parents2)
 
-        population = new_pop
+        # bit-flip mutation
+        mut_mask = np.random.random(size=(pop_size - 1, num_vars)) < mut_rate
+        children ^= mut_mask.astype(np.int8)
+
+        new_pop[1:] = children
+        new_fit = evaluate_pop(new_pop, pos_mask, neg_mask)
+
+        pop = new_pop
         fitnesses = new_fit
         generation += 1
 
         # update best
-        gen_best = max(range(len(population)), key=lambda i: fitnesses[i])
+        gen_best = int(np.argmax(fitnesses))
         if fitnesses[gen_best] > best_fitness:
-            best_fitness = fitnesses[gen_best]
-            best_individual = bytearray(population[gen_best])
+            best_fitness = int(fitnesses[gen_best])
+            best_individual = pop[gen_best].copy()
+
+    # final local search: polish best solution with remaining time
+    ls_ind = best_individual.copy()
+    ls_ind, ls_fit = local_search(ls_ind, pos_mask, neg_mask, var_clauses)
+    if ls_fit > best_fitness:
+        best_fitness = ls_fit
+        best_individual = ls_ind
 
     t = generation * pop_size
     xbest_str = ''.join(str(b) for b in best_individual)
