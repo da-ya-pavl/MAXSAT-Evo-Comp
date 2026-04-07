@@ -109,7 +109,7 @@ def clause_sat_counts(ind, pos_mask, neg_mask):
 def local_search(ind, pos_mask, neg_mask, var_clauses, max_passes=2):
     """incremental first-improvement local search.
     only recomputes clauses affected by each flip."""
-    sat = clause_sat_counts(ind, pos_mask, neg_mask)
+    sat = clause_sat_counts(ind, pos_mask, neg_mask).astype(np.int32)
     current_fit = int(np.sum(sat > 0))
     n = len(ind)
 
