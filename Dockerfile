@@ -1,5 +1,5 @@
 FROM pklehre/ec2025-lab2
 
-ADD maxsat.py /bin
+ADD pxi357.py /bin
 
-CMD ["-username", "pxi357", "-submission", "python3 /bin/maxsat.py"]
+CMD ["-username", "pxi357", "-submission", "python3 /bin/pxi357.py"]

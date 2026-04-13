@@ -6,7 +6,7 @@ import os
 import sys
 import time
 
-from maxsat import parse_wdimacs, run_ea
+from pxi357 import parse_wdimacs, run_ea
 
 BENCHMARKS = {
     "scpclr10": "mse17-complete-unweighted-benchmarks/set-covering/scpclr10_maxsat.wcnf.gz",
